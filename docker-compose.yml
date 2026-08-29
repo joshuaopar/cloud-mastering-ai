@@ -1,0 +1,38 @@
+version: "3.8"
+
+services:
+  api:
+    build: ./backend
+    ports:
+      - "8000:8000"
+    environment:
+      - PYTHONUNBUFFERED=1
+      # Comma-separated list, e.g. https://yourapp.com,https://www.yourapp.com — "*" for local dev only.
+      - ALLOWED_ORIGINS=*
+      - MAX_UPLOAD_MB=50
+      - WORKER_THREADS=2
+    volumes:
+      # Dev convenience (live-reload without rebuilding). NOTE: this shadows the
+      # numba JIT cache that was pre-warmed into the image at build time, so the
+      # first request after `docker-compose up` locally will eat the ~2s compile
+      # cost again. Remove this volume for a production deploy so the image runs
+      # exactly as built.
+      - ./backend:/app
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  web:
+    image: nginx:alpine
+    ports:
+      - "3000:80"
+    volumes:
+      - ./frontend:/usr/share/nginx/html:ro
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
