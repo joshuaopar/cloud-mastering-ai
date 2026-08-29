@@ -30,4 +30,8 @@ EXPOSE 8000
 # one uvicorn worker would split job state across processes and break status polling —
 # scale horizontally with multiple containers behind a load balancer + shared Redis
 # job store instead of multiple workers in one container. See README "Scaling" notes.
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+#
+# Shell form (not exec-form array) so $PORT actually expands: Render injects PORT at
+# runtime (default 10000) and expects the app to bind to it, not to a hardcoded port.
+# Falls back to 8000 for local `docker run`/docker-compose where PORT isn't set.
+CMD sh -c "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1"
