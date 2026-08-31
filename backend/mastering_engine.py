@@ -1,3 +1,4 @@
+
 """
 MasterAI Cloud - Intelligent Mastering Engine
 Analyzes audio features and applies context-aware mastering.
@@ -58,18 +59,27 @@ class MasteringEngine:
 
     # ───────────────────────── Analysis ─────────────────────────
     def analyze(self, y: np.ndarray, sr: int) -> dict:
-        """Extract spectral & temporal features."""
+        """Extract spectral & temporal features.
+
+        Memory note: every librosa.feature.* call recomputes a full STFT internally
+        if you don't pass one in. Calling 5 of them separately (as this used to)
+        meant 5 full complex spectrograms alive in memory at once — on a long or
+        even medium-length track that's easily 300-500MB+, which is what was
+        crashing the 512MB free-tier instance. Computing the STFT once and passing
+        S= into each feature call avoids that entirely.
+        """
         self.sr = sr
         mono = np.mean(y, axis=0) if y.ndim > 1 else y.copy()
+        mono = np.ascontiguousarray(mono, dtype=np.float32)
 
         # Temporal
         peak = np.max(np.abs(mono))
 
-        # True peak — oversample 4x so inter-sample peaks that a DAC would
-        # reconstruct (and could clip on) are actually caught.
+        # True peak — oversampled in chunks so a long track never needs one giant
+        # oversample-factor-times-larger buffer held in memory all at once.
         true_peak_db = self._true_peak_db(y if y.ndim > 1 else np.vstack([mono, mono]), sr)
 
-        rms = np.sqrt(np.mean(mono ** 2))
+        rms = np.sqrt(np.mean(mono.astype(np.float64) ** 2))
         crest = 20 * np.log10(peak / (rms + 1e-10))
 
         # Integrated loudness — real ITU-R BS.1770 K-weighted LUFS via pyloudnorm,
@@ -82,6 +92,7 @@ class MasteringEngine:
                 integrated_loudness = -70.0
         except Exception:
             integrated_loudness = -70.0
+        del stereo_for_meter
 
         # Short-term loudness range (approx dynamic range) still via gated RMS windows
         frame_len = int(0.4 * sr)
@@ -90,23 +101,29 @@ class MasteringEngine:
             frame_rms = np.sqrt(np.mean(frames ** 2, axis=0))
             frame_rms_db = 20 * np.log10(frame_rms + 1e-10)
             dynamic_range = float(np.percentile(frame_rms_db, 95) - np.percentile(frame_rms_db, 5))
+            del frames
         else:
             dynamic_range = 0.0
 
-        # Spectral
-        cent = float(librosa.feature.spectral_centroid(y=mono, sr=sr)[0].mean())
-        rolloff = float(librosa.feature.spectral_rolloff(y=mono, sr=sr)[0].mean())
-        bandwidth = float(librosa.feature.spectral_bandwidth(y=mono, sr=sr)[0].mean())
-        zcr = float(librosa.feature.zero_crossing_rate(mono)[0].mean())
-        contrast = librosa.feature.spectral_contrast(y=mono, sr=sr)[0].mean()
+        # Spectral — one shared magnitude spectrogram for every feature below.
+        # A smaller FFT window is plenty of resolution for these time-averaged
+        # summary stats, which also shrinks the array further.
+        n_fft = 1024
+        S = np.abs(librosa.stft(mono, n_fft=n_fft, hop_length=512)).astype(np.float32)
 
-        # Bass ratio (energy below 150 Hz vs total)
-        stft = np.abs(librosa.stft(mono))
-        freqs = librosa.fft_frequencies(sr=sr)
+        cent = float(librosa.feature.spectral_centroid(sr=sr, S=S)[0].mean())
+        rolloff = float(librosa.feature.spectral_rolloff(sr=sr, S=S)[0].mean())
+        bandwidth = float(librosa.feature.spectral_bandwidth(sr=sr, S=S)[0].mean())
+        contrast = librosa.feature.spectral_contrast(sr=sr, S=S)[0].mean()
+        zcr = float(librosa.feature.zero_crossing_rate(mono)[0].mean())
+
+        # Bass ratio (energy below 150 Hz vs total) reuses the same S — no third pass.
+        freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
         bass_mask = freqs < 150
-        bass_energy = np.sum(stft[bass_mask] ** 2)
-        total_energy = np.sum(stft ** 2)
+        bass_energy = np.sum(S[bass_mask] ** 2, dtype=np.float64)
+        total_energy = np.sum(S ** 2, dtype=np.float64)
         bass_ratio = float(bass_energy / (total_energy + 1e-10))
+        del S
 
         return {
             "integrated_loudness_db": round(integrated_loudness, 2),
@@ -121,14 +138,21 @@ class MasteringEngine:
             "bass_ratio": round(bass_ratio, 3),
         }
 
-    def _true_peak_db(self, y: np.ndarray, sr: int, oversample: int = 4) -> float:
-        """Estimate true peak by oversampling before measuring, per ITU-R BS.1770 guidance."""
+    def _true_peak_db(self, y: np.ndarray, sr: int, oversample: int = 4,
+                       chunk_size: int = 1_000_000) -> float:
+        """Estimate true peak by oversampling in chunks, per ITU-R BS.1770 guidance —
+        chunked so memory use stays flat regardless of track length instead of scaling
+        with (track length × oversample factor)."""
         peak_lin = 0.0
         for ch in range(y.shape[0]):
-            up = signal.resample_poly(y[ch], oversample, 1)
-            ch_peak = np.max(np.abs(up))
-            if ch_peak > peak_lin:
-                peak_lin = ch_peak
+            channel = y[ch]
+            for start in range(0, len(channel), chunk_size):
+                block = channel[start:start + chunk_size]
+                up = signal.resample_poly(block, oversample, 1)
+                block_peak = np.max(np.abs(up))
+                if block_peak > peak_lin:
+                    peak_lin = block_peak
+                del up
         return 20 * np.log10(peak_lin + 1e-10)
 
     # ───────────────────────── Classification ─────────────────────────
