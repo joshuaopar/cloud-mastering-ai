@@ -1,3 +1,4 @@
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -416,6 +417,27 @@ let originalUrl = null;
 let masteredBlob = null;
 let analysisData = null;
 
+// ─── Network-resilient fetch ───
+// On a slow/unstable mobile connection, a single dropped packet can surface as
+// "Failed to fetch" even though the server handled the request fine. Retry a
+// couple of times with backoff before giving up, and let the caller show
+// progress text so it's clear we're retrying, not stuck.
+async function fetchWithRetry(url, options, onRetry, maxRetries = 2) {
+  let lastErr;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await fetch(url, options);
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxRetries) {
+        if (onRetry) onRetry(attempt + 1, maxRetries);
+        await new Promise(r => setTimeout(r, 1500 * (attempt + 1)));
+      }
+    }
+  }
+  throw new Error('Connection kept dropping — check your network signal and try again. (' + lastErr.message + ')');
+}
+
 // ─── Upload Zone ───
 const uploadZone = document.getElementById('uploadZone');
 const fileInput = document.getElementById('fileInput');
@@ -471,7 +493,11 @@ async function handleFile(file) {
     const form = new FormData();
     form.append('file', file);
 
-    const res = await fetch(API_BASE() + '/analyze', { method: 'POST', body: form });
+    const res = await fetchWithRetry(
+      API_BASE() + '/analyze',
+      { method: 'POST', body: form },
+      (attempt, max) => setProgress(10, `Connection dropped, retrying (${attempt}/${max})…`)
+    );
     if (!res.ok) throw new Error((await res.json()).detail || 'Analysis failed');
 
     analysisData = await res.json();
@@ -548,14 +574,22 @@ async function doMaster() {
     form.append('file', currentFile);
     form.append('kind', 'master');
 
-    const createRes = await fetch(API_BASE() + '/jobs', { method: 'POST', body: form });
+    const createRes = await fetchWithRetry(
+      API_BASE() + '/jobs',
+      { method: 'POST', body: form },
+      (attempt, max) => setProgress(2, `Connection dropped, retrying (${attempt}/${max})…`)
+    );
     if (!createRes.ok) throw new Error((await createRes.json()).detail || 'Could not start mastering job');
     const job = await createRes.json();
 
     const finalStatus = await pollJob(job.job_id);
     if (finalStatus.status === 'error') throw new Error(finalStatus.message || 'Mastering failed');
 
-    const downloadRes = await fetch(API_BASE() + `/jobs/${job.job_id}/download`);
+    const downloadRes = await fetchWithRetry(
+      API_BASE() + `/jobs/${job.job_id}/download`,
+      {},
+      (attempt, max) => setProgress(95, `Connection dropped, retrying download (${attempt}/${max})…`)
+    );
     if (!downloadRes.ok) throw new Error('Could not fetch mastered file');
     masteredBlob = await downloadRes.blob();
     const masteredUrl = URL.createObjectURL(masteredBlob);
