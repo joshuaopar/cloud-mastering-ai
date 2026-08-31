@@ -4,6 +4,7 @@ FastAPI backend for intelligent audio mastering.
 """
 import os
 import io
+import gc
 import json
 import time
 import uuid
@@ -170,6 +171,8 @@ def _run_master_job(job_id: str, in_path: str, kind: str, custom_params: Optiona
 
         _set_job(job_id, progress=85, message="Encoding output…")
         sf.write(out_wav, y_mastered, sr, subtype="PCM_16", format="WAV")
+        del y, y_mastered
+        gc.collect()
 
         result = {
             "features": _round_dict(features),
@@ -225,6 +228,8 @@ async def analyze(file: UploadFile = File(...)):
         features = engine.analyze(y, sr)
         styles = engine.classify(features)
         params = engine.generate_params(features, styles)
+        del y
+        gc.collect()
 
         return {
             "features": _round_dict(features),
