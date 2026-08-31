@@ -4,7 +4,6 @@ FastAPI backend for intelligent audio mastering.
 """
 import os
 import io
-import gc
 import json
 import time
 import uuid
@@ -31,11 +30,6 @@ app = FastAPI(
     version="1.1.0",
 )
 
-# ── CORS ──
-# Configure via ALLOWED_ORIGINS env var (comma-separated). Defaults to "*" for local
-# dev. Note: credentials are NOT allowed here since the API uses no cookies/sessions —
-# combining wildcard origins with allow_credentials=True is both insecure and rejected
-# by most browsers anyway.
 _allowed_origins = os.environ.get("ALLOWED_ORIGINS", "*")
 ALLOWED_ORIGINS = [o.strip() for o in _allowed_origins.split(",")] if _allowed_origins != "*" else ["*"]
 
@@ -49,14 +43,15 @@ app.add_middleware(
 
 engine = MasteringEngine()
 
-# ── Upload limits ──
 MAX_UPLOAD_MB = float(os.environ.get("MAX_UPLOAD_MB", "50"))
 MAX_UPLOAD_BYTES = int(MAX_UPLOAD_MB * 1024 * 1024)
 
-# ── Job store ──
-# In-memory dict + a small thread pool. This is fine for a single backend instance.
-# To scale beyond one instance/worker, swap this for Redis + RQ/Celery so job state is
-# shared across processes and machines instead of living in this process's memory.
+# On a 512MB instance (Render's Free and even paid Starter tier are both 512MB — only
+# Standard and above give more), the mastering chain's memory scales with track length.
+# Reject anything too long to safely process rather than crashing the whole container
+# mid-job. Raise this via env var on a bigger instance (e.g. Render Standard, 2GB RAM).
+MAX_DURATION_SECONDS = float(os.environ.get("MAX_DURATION_SECONDS", "100"))
+
 JOBS_DIR = os.path.join(tempfile.gettempdir(), "masterai_jobs")
 os.makedirs(JOBS_DIR, exist_ok=True)
 
@@ -84,7 +79,7 @@ def _get_job(job_id: str) -> dict:
 
 class JobStatus(BaseModel):
     job_id: str
-    status: str  # queued | analyzing | mastering | packaging | done | error
+    status: str
     progress: int
     message: str
     kind: str
@@ -96,8 +91,6 @@ class AnalysisResponse(BaseModel):
     suggested_params: dict
     target_loudness: float
 
-
-# ───────────────────────── Helpers ─────────────────────────
 
 def _round_dict(d: dict) -> dict:
     return {k: round(float(v), 4) if isinstance(v, (int, float, np.floating)) else v for k, v in d.items()}
@@ -151,8 +144,6 @@ def _validate_audio_upload(file: UploadFile):
         raise HTTPException(status_code=400, detail="File must be an audio file.")
 
 
-# ───────────────────────── Background job runner ─────────────────────────
-
 def _run_master_job(job_id: str, in_path: str, kind: str, custom_params: Optional[dict]):
     """Runs in a worker thread. Updates the shared job dict as it progresses so
     clients polling GET /jobs/{job_id} see real state, not a simulated timer."""
@@ -160,6 +151,14 @@ def _run_master_job(job_id: str, in_path: str, kind: str, custom_params: Optiona
     try:
         _set_job(job_id, status="analyzing", progress=10, message="Loading & analyzing audio…")
         y, sr = _load_audio(in_path)
+
+        duration_s = y.shape[-1] / sr
+        if duration_s > MAX_DURATION_SECONDS:
+            _set_job(job_id, status="error", progress=0,
+                      message=(f"Track is {duration_s:.0f}s long, which exceeds this server's "
+                                f"{MAX_DURATION_SECONDS:.0f}s safe limit on its current instance size. "
+                                f"Try a shorter clip, or upgrade the instance for longer tracks."))
+            return
 
         _set_job(job_id, status="mastering", progress=35, message="Running mastering chain…")
         y_mastered, features, styles, params = engine.master(y, sr)
@@ -171,8 +170,6 @@ def _run_master_job(job_id: str, in_path: str, kind: str, custom_params: Optiona
 
         _set_job(job_id, progress=85, message="Encoding output…")
         sf.write(out_wav, y_mastered, sr, subtype="PCM_16", format="WAV")
-        del y, y_mastered
-        gc.collect()
 
         result = {
             "features": _round_dict(features),
@@ -201,8 +198,6 @@ def _run_master_job(job_id: str, in_path: str, kind: str, custom_params: Optiona
         _cleanup(in_path)
 
 
-# ───────────────────────── Endpoints ─────────────────────────
-
 @app.get("/")
 def root():
     return {"service": "MasterAI Cloud", "version": "1.1.0", "status": "online"}
@@ -215,11 +210,7 @@ def health():
 
 @app.post("/analyze", response_model=AnalysisResponse)
 async def analyze(file: UploadFile = File(...)):
-    """
-    Upload an audio file and get back its spectral analysis,
-    detected style tags, and suggested mastering parameters.
-    Kept synchronous — analysis alone is fast (no heavy DSP chain).
-    """
+    """Kept synchronous — analysis alone is fast (no heavy DSP chain)."""
     _validate_audio_upload(file)
     tmp_in = tempfile.mktemp(suffix=".wav")
     try:
@@ -228,8 +219,6 @@ async def analyze(file: UploadFile = File(...)):
         features = engine.analyze(y, sr)
         styles = engine.classify(features)
         params = engine.generate_params(features, styles)
-        del y
-        gc.collect()
 
         return {
             "features": _round_dict(features),
@@ -248,13 +237,11 @@ async def analyze(file: UploadFile = File(...)):
 @app.post("/jobs", response_model=JobStatus)
 async def create_job(
     file: UploadFile = File(...),
-    kind: str = Form("master"),  # "master" | "master_with_analysis"
+    kind: str = Form("master"),
     custom_params: Optional[str] = Form(None),
 ):
-    """
-    Start an async mastering job. Returns immediately with a job_id;
-    poll GET /jobs/{job_id} for real progress, then GET /jobs/{job_id}/download when done.
-    """
+    """Start an async mastering job. Returns immediately with a job_id;
+    poll GET /jobs/{job_id} for real progress, then GET /jobs/{job_id}/download when done."""
     if kind not in ("master", "master_with_analysis"):
         raise HTTPException(status_code=400, detail="kind must be 'master' or 'master_with_analysis'.")
     _validate_audio_upload(file)
@@ -290,7 +277,6 @@ def get_job(job_id: str):
 
 @app.get("/jobs/{job_id}/result")
 def get_job_result(job_id: str):
-    """Full analysis/params payload once a job is done (mirrors /analyze's shape)."""
     job = _get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found.")
@@ -309,11 +295,6 @@ def download_job(job_id: str):
     return FileResponse(job["result_path"], media_type=job["result_media_type"], filename=job["result_filename"])
 
 
-# ───────────────────────── Legacy synchronous endpoints ─────────────────────────
-# Kept for backwards compatibility (README curl examples, simple scripts). These block
-# the request until processing finishes — prefer /jobs for anything the frontend drives,
-# since it gives real progress instead of a blocking wait.
-
 @app.post("/master")
 async def master(file: UploadFile = File(...), custom_params: Optional[str] = Form(None)):
     _validate_audio_upload(file)
@@ -322,6 +303,11 @@ async def master(file: UploadFile = File(...), custom_params: Optional[str] = Fo
     try:
         await _save_upload(file, tmp_in)
         y, sr = _load_audio(tmp_in)
+        duration_s = y.shape[-1] / sr
+        if duration_s > MAX_DURATION_SECONDS:
+            raise HTTPException(status_code=413, detail=(
+                f"Track is {duration_s:.0f}s long, which exceeds this server's "
+                f"{MAX_DURATION_SECONDS:.0f}s safe limit on its current instance size."))
         y_mastered, features, styles, params = engine.master(y, sr)
 
         if custom_params:
@@ -354,6 +340,11 @@ async def master_with_analysis(file: UploadFile = File(...)):
     try:
         await _save_upload(file, tmp_in)
         y, sr = _load_audio(tmp_in)
+        duration_s = y.shape[-1] / sr
+        if duration_s > MAX_DURATION_SECONDS:
+            raise HTTPException(status_code=413, detail=(
+                f"Track is {duration_s:.0f}s long, which exceeds this server's "
+                f"{MAX_DURATION_SECONDS:.0f}s safe limit on its current instance size."))
         y_mastered, features, styles, params = engine.master(y, sr)
         sf.write(tmp_out, y_mastered, sr, subtype="PCM_16", format="WAV")
 
@@ -381,8 +372,6 @@ async def master_with_analysis(file: UploadFile = File(...)):
         _cleanup(tmp_in)
 
 
-# ───────────────────────── Housekeeping ─────────────────────────
-
 def _purge_old_jobs(max_age_seconds: int = 3600):
     """Background sweep so job files/dirs don't accumulate forever on disk."""
     while True:
@@ -397,3 +386,4 @@ def _purge_old_jobs(max_age_seconds: int = 3600):
 
 
 threading.Thread(target=_purge_old_jobs, daemon=True).start()
+        
